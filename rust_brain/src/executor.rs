@@ -20,6 +20,19 @@ sol! {
     interface IUniV3 { function slot0() external view returns (uint160 sqrtPriceX96, int24 tick, uint16 obsIdx, uint16 obsCard, uint16 obsCardNext, uint32 feeProto, bool unlocked); }
 }
 fn to_f64(u: U256) -> f64 { let l = u.as_limbs(); l[0] as f64 + (l[1] as f64) * 18446744073709551616.0 }
+pub async fn fire_live_arb(rpc: &str, pk: &str, hands_addr: Address, loan_usd: f64, steps_raw: Vec<(u8, Address, Address, bool)>) -> Result<(), Box<dyn std::error::Error>> {
+    let signer: PrivateKeySigner = pk.parse()?;
+    let provider = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(rpc.parse()?);
+    let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let steps: Vec<IWhaleHands::Step> = steps_raw.into_iter().map(|(kind, pool, tokenIn, zeroForOne)| IWhaleHands::Step { kind, pool, tokenIn, zeroForOne }).collect();
+    let loan_raw = U256::from((loan_usd * 1e6) as u128);
+    let min_p = U256::from(500_000_u128);
+    let hands = IWhaleHands::new(hands_addr, &provider);
+    hands.executeArb(usdc, loan_raw, min_p, steps.clone()).gas(1_500_000).call().await?;
+    let rc = hands.executeArb(usdc, loan_raw, min_p, steps).gas(1_500_000).send().await?.get_receipt().await?;
+    println!("[LIVE FIRE] Status: {} | Gas Used: {}", rc.status(), rc.gas_used);
+    Ok(())
+}
 pub async fn run_anvil_exec_test() -> Result<(), Box<dyn std::error::Error>> {
     let rpc = env::var("RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8545".to_string());
     let pk = env::var("PRIVATE_KEY").unwrap_or_else(|_| "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_string());
@@ -35,7 +48,6 @@ pub async fn run_anvil_exec_test() -> Result<(), Box<dyn std::error::Error>> {
     let a2 = IAeroV2::new(aero_v2, &provider);
     let u3 = IUniV3::new(uni_v3, &provider);
     let dump = U256::from(80_000_000_000_000_000_000_u128);
-    println!("[RUST EXEC] Simulating 80 WETH Whale Dump on Anvil...");
     IWETH::new(weth, &provider).deposit().value(dump).send().await?.get_receipt().await?;
     IERC20::new(weth, &provider).transfer(aero_v2, dump).send().await?.get_receipt().await?;
     let out = a2.getAmountOut(dump, weth).call().await?;
@@ -46,18 +58,11 @@ pub async fn run_anvil_exec_test() -> Result<(), Box<dyn std::error::Error>> {
     let (r_eth, r_usdc) = (to_f64(res.r0) / 1e18, to_f64(res.r1) / 1e6);
     let m = px_u3 * 0.9995 * r_eth * 0.997;
     let loan_usd = ((m * r_usdc).sqrt() - r_usdc).max(0.0) / 0.997;
-    println!("[RUST BRAIN] Break Found! UniV3:${:.2} vs AeroV2:${:.2} | Calculus Loan:${:.2}", px_u3, r_usdc/r_eth, loan_usd);
-    let steps = vec![IWhaleHands::Step { kind: 1, pool: aero_v2, tokenIn: usdc, zeroForOne: false }, IWhaleHands::Step { kind: 0, pool: uni_v3, tokenIn: weth, zeroForOne: true }];
-    let loan_raw = U256::from((loan_usd * 1e6) as u128);
-    let min_p = U256::from(100_000_000_u128);
-    let hands = IWhaleHands::new(hands_addr, &provider);
-    hands.executeArb(usdc, loan_raw, min_p, steps.clone()).gas(1_500_000).call().await?;
-    println!("[RUST SAFETY] eth_call PASSED! Signing & firing WhaleHands from Rust...");
+    let steps = vec![(1_u8, aero_v2, usdc, false), (0_u8, uni_v3, weth, true)];
     let usdc_c = IERC20::new(usdc, &provider);
     let b0 = usdc_c.balanceOf(acct).call().await?;
-    let rc = hands.executeArb(usdc, loan_raw, min_p, steps).gas(1_500_000).send().await?.get_receipt().await?;
+    fire_live_arb(&rpc, &pk, hands_addr, loan_usd, steps).await?;
     let b1 = usdc_c.balanceOf(acct).call().await?;
-    let prof = to_f64(b1.saturating_sub(b0)) / 1e6;
-    println!("[RUST EXECUTED!] Status: {} | Gas Used: {} | Profit Landed: +${:.2} USDC", rc.status(), rc.gas_used, prof);
+    println!("[RUST EXECUTED!] Profit: +${:.2} USDC", to_f64(b1.saturating_sub(b0)) / 1e6);
     Ok(())
 }

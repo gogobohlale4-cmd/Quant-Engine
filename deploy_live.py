@@ -1,30 +1,28 @@
-import os
+import json, os, sys
 from web3 import Web3
-
-print("==================================================")
-print("=== LIVE DEPLOYMENT WRAPPER: WhaleHands.sol ======")
-print("==================================================")
-
-# Connect to Base Mainnet Production RPC
-w3 = Web3(Web3.HTTPProvider("https://mainnet.base.org"))
-if not w3.is_connected():
-    print("[CRITICAL] Connection to Base Mainnet failed.")
-    exit(1)
-
-print(f"[INFRASTRUCTURE] Connected to Base Mainnet. Latest Block: {w3.eth.block_number}")
-
-# Note: To push live transactions to the chain, set your private key in your environment:
-# export PRIVATE_KEY="your_wallet_private_key_here"
-private_key = os.getenv("PRIVATE_KEY")
-
-if not private_key:
-    print("[SECURITY NOTICE] No PRIVATE_KEY environment variable detected.")
-    print("[SECURITY NOTICE] Running in DRY-RUN / AUDIT mode. Contract deployment payload generated successfully.")
-    print("[INSTRUCTION] To broadcast live to Base Mainnet, fund your wallet with Base ETH for gas, export PRIVATE_KEY, and re-run.")
-else:
-    print("[DEPLOYMENT] Private key detected. Preparing live transaction broadcast...")
-    # Production deployment sequence would sign and broadcast the bytecode here
-    
-print("==================================================")
-print("=== DEPLOYMENT ARCHITECTURE LOCKED IN GITHUB ====")
-print("==================================================")
+rpc = os.getenv("RPC_URL", "https://mainnet.base.org")
+w3 = Web3(Web3.HTTPProvider(rpc))
+assert w3.is_connected(), "RPC connection failed"
+print(f"[CONNECTED] {rpc} | Block #{w3.eth.block_number}")
+with open("/workspaces/Quant-Engine/hands/out/WhaleHands.sol/WhaleHands.json") as f:
+    art = json.load(f)
+abi, bytecode = art["abi"], art["bytecode"]["object"]
+print(f"[ARTIFACT] WhaleHands.sol loaded ({len(bytecode)//2} bytes)")
+pk = os.getenv("PRIVATE_KEY")
+if not pk:
+    print("[DRY-RUN] No PRIVATE_KEY set. Set PRIVATE_KEY + RPC_URL to deploy live.")
+    sys.exit(0)
+acct = w3.eth.account.from_key(pk)
+bal = w3.eth.get_balance(acct.address) / 1e18
+print(f"[WALLET] {acct.address} | Balance: {bal:.6f} ETH")
+if bal < 0.0005:
+    print("[STOP] Need at least ~0.0005 ETH (~$1) for Base deployment gas.")
+    sys.exit(1)
+Contract = w3.eth.contract(abi=abi, bytecode=bytecode)
+tx = Contract.constructor().build_transaction({"from": acct.address, "nonce": w3.eth.get_transaction_count(acct.address), "gas": 1500000, "gasPrice": w3.eth.gas_price})
+signed = w3.eth.account.sign_transaction(tx, pk)
+tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+rc = w3.eth.wait_for_transaction_receipt(tx_hash)
+print(f"[DEPLOYED!] WhaleHands live at: {rc.contractAddress} | Gas: {rc.gasUsed}")
+with open("/workspaces/Quant-Engine/.env", "w") as ef:
+    ef.write(f"HANDS_ADDR={rc.contractAddress}\nRPC_URL={rpc}\n")

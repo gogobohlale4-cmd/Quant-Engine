@@ -21,6 +21,7 @@ sol! {
     }
     interface IAeroFactory { function getFee(address pool, bool stable) external view returns (uint256); }
 }
+struct Edge { u: Address, v: Address, r: f64, name: String, pid: usize, kind: u8, pool: Address, t_in: Address, zfo: bool }
 const USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 const WETH: Address = address!("0x4200000000000000000000000000000000000006");
 const CBBTC: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
@@ -36,8 +37,11 @@ fn u256_to_f64(b: &[u8]) -> f64 {
     l[0] as f64 + (l[1] as f64) * 18446744073709551616.0
 }
 pub async fn run_base_grid(shared_cex: Arc<RwLock<CexQuote>>, shared_liq: Arc<RwLock<LiqState>>) -> Result<(), Box<dyn std::error::Error>> {
-    let ws = WsConnect::new("wss://base-rpc.publicnode.com");
-    let provider = ProviderBuilder::new().connect_ws(ws).await?;
+    let ws_url = std::env::var("WS_URL").unwrap_or_else(|_| "wss://base-rpc.publicnode.com".to_string());
+    let http_rpc = std::env::var("RPC_URL").unwrap_or_else(|_| "https://mainnet.base.org".to_string());
+    let forever = std::env::var("FOREVER").unwrap_or_default() == "1";
+    let live_exec = std::env::var("LIVE_EXEC").unwrap_or_default() == "1";
+    let provider = ProviderBuilder::new().connect_ws(WsConnect::new(&ws_url)).await?;
     let mc = IMulticall3::new(address!("0xcA11bde05977b3631167028862bE2a173976CA11"), &provider);
     let af = address!("0x420DD381b31aEf6683db6B902084cB0FFECe40Da");
     let v3p = [("UniV3", address!("0xd0b53D9277642d899DF5C87A3966A349A798F224")), ("CakeV3", address!("0x72ab388e2e2f6facef59e3c3fa2c4e29011c2d38")), ("AeroCL", address!("0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59")), ("UniV3", address!("0xfBB6Eed8e7aa03B138556eeDaF5D271A5e1e43ef")), ("UniV3", address!("0x8c7080564b5a792a33ef2fd473fba6364d5495e5")), ("AeroCL", address!("0x3e66e55e97ce60096f74b7C475e8249f2D31a9fb")), ("AeroCL", address!("0x82321f3beb69f503380d6b233857d5c43562e2d0"))];
@@ -64,15 +68,15 @@ pub async fn run_base_grid(shared_cex: Arc<RwLock<CexQuote>>, shared_liq: Arc<Rw
     let mut logf = OpenOptions::new().create(true).write(true).truncate(true).open("/workspaces/Quant-Engine/logs.csv")?;
     writeln!(logf, "block,dex_pct,cexdex_pct,liq_targets,min_hf,math_us,route")?;
     let mut sub = provider.subscribe_blocks().await?;
-    println!("=== ALL 3 REAL ENGINES ACTIVE: DEX + COINBASE CEX-DEX + AAVE LIQ ===");
+    println!("=== PRODUCTION ENGINE LIVE (LIVE_EXEC={}, FOREVER={}) ===", live_exec, forever);
     let mut seen = 0;
     while let Ok(hdr) = sub.recv().await {
         seen += 1;
         if let Ok(ret) = mc.tryBlockAndAggregate(false, calls.clone()).call().await {
             let t_math = Instant::now();
-            let mut edges: Vec<(Address, Address, f64, String, usize)> = Vec::new();
+            let mut edges: Vec<Edge> = Vec::new();
             let (mut dex_buy, mut dex_sell) = (999999.0_f64, 0.0_f64);
-            for (i, (nm, _)) in v3p.iter().enumerate() {
+            for (i, (nm, paddr)) in v3p.iter().enumerate() {
                 let k = i * 4;
                 let (r0, r1, r2, r3) = (&ret.returnData[k], &ret.returnData[k+1], &ret.returnData[k+2], &ret.returnData[k+3]);
                 if !r0.success || !r1.success || !r2.success || !r3.success || r0.returnData.len() < 32 || r1.returnData.len() < 32 || r2.returnData.len() < 32 || r3.returnData.len() < 32 { continue; }
@@ -85,10 +89,10 @@ pub async fn run_base_grid(shared_cex: Arc<RwLock<CexQuote>>, shared_liq: Arc<Rw
                 let ratio = sq / 79228162514264337593543950336.0_f64;
                 let p01 = ratio * ratio * 10.0_f64.powi(d0 - d1);
                 if s0 == 1 && s1 == 0 { dex_buy = dex_buy.min(p01 / (1.0 - fee)); dex_sell = dex_sell.max(p01 * (1.0 - fee)); }
-                edges.push((t0, t1, (1.0 - fee) * p01, format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s0], SYMS[s1]), i));
-                edges.push((t1, t0, (1.0 - fee) / p01, format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s1], SYMS[s0]), i));
+                edges.push(Edge { u: t0, v: t1, r: (1.0 - fee) * p01, name: format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s0], SYMS[s1]), pid: i, kind: 0, pool: *paddr, t_in: t0, zfo: true });
+                edges.push(Edge { u: t1, v: t0, r: (1.0 - fee) / p01, name: format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s1], SYMS[s0]), pid: i, kind: 0, pool: *paddr, t_in: t1, zfo: false });
             }
-            for (i, (nm, _)) in a2p.iter().enumerate() {
+            for (i, (nm, paddr)) in a2p.iter().enumerate() {
                 let k = v3p.len() * 4 + i * 4;
                 let (r0, r1, r2, r3) = (&ret.returnData[k], &ret.returnData[k+1], &ret.returnData[k+2], &ret.returnData[k+3]);
                 if !r0.success || !r1.success || !r2.success || r0.returnData.len() < 32 || r1.returnData.len() < 32 || r2.returnData.len() < 64 { continue; }
@@ -102,22 +106,22 @@ pub async fn run_base_grid(shared_cex: Arc<RwLock<CexQuote>>, shared_liq: Arc<Rw
                 let p01 = hr1 / hr0;
                 let pid = v3p.len() + i;
                 if s0 == 1 && s1 == 0 { dex_buy = dex_buy.min(p01 / (1.0 - fee)); dex_sell = dex_sell.max(p01 * (1.0 - fee)); }
-                edges.push((t0, t1, (1.0 - fee) * p01, format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s0], SYMS[s1]), pid));
-                edges.push((t1, t0, (1.0 - fee) / p01, format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s1], SYMS[s0]), pid));
+                edges.push(Edge { u: t0, v: t1, r: (1.0 - fee) * p01, name: format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s0], SYMS[s1]), pid, kind: 1, pool: *paddr, t_in: t0, zfo: true });
+                edges.push(Edge { u: t1, v: t0, r: (1.0 - fee) / p01, name: format!("{}({:.2}%):{}->{}", nm, fee*100.0, SYMS[s1], SYMS[s0]), pid, kind: 1, pool: *paddr, t_in: t1, zfo: false });
             }
-            let mut best = (-999.0_f64, String::new());
-            for (u1, v1, r1, n1, p1) in &edges {
-                if *u1 != USDC { continue; }
-                for (u2, v2, r2, n2, p2) in &edges {
-                    if u2 != v1 || p2 == p1 { continue; }
-                    if *v2 == USDC {
-                        let net = (r1 * r2 - 1.0) * 100.0;
-                        if net > best.0 { best = (net, format!("{} -> {}", n1, n2)); }
+            let (mut best_pct, mut best_route, mut best_steps) = (-999.0_f64, String::new(), Vec::new());
+            for e1 in &edges {
+                if e1.u != USDC { continue; }
+                for e2 in &edges {
+                    if e2.u != e1.v || e2.pid == e1.pid { continue; }
+                    if e2.v == USDC {
+                        let net = (e1.r * e2.r - 1.0) * 100.0;
+                        if net > best_pct { best_pct = net; best_route = format!("{} -> {}", e1.name, e2.name); best_steps = vec![(e1.kind, e1.pool, e1.t_in, e1.zfo), (e2.kind, e2.pool, e2.t_in, e2.zfo)]; }
                     }
-                    for (u3, v3, r3, n3, p3) in &edges {
-                        if u3 == v2 && *v3 == USDC && *v2 != USDC && p3 != p2 && p3 != p1 {
-                            let net = (r1 * r2 * r3 - 1.0) * 100.0;
-                            if net > best.0 { best = (net, format!("{} -> {} -> {}", n1, n2, n3)); }
+                    for e3 in &edges {
+                        if e3.u == e2.v && e3.v == USDC && e2.v != USDC && e3.pid != e2.pid && e3.pid != e1.pid {
+                            let net = (e1.r * e2.r * e3.r - 1.0) * 100.0;
+                            if net > best_pct { best_pct = net; best_route = format!("{} -> {} -> {}", e1.name, e2.name, e3.name); best_steps = vec![(e1.kind, e1.pool, e1.t_in, e1.zfo), (e2.kind, e2.pool, e2.t_in, e2.zfo), (e3.kind, e3.pool, e3.t_in, e3.zfo)]; }
                         }
                     }
                 }
@@ -126,12 +130,18 @@ pub async fn run_base_grid(shared_cex: Arc<RwLock<CexQuote>>, shared_liq: Arc<Rw
             let lq = if let Ok(g) = shared_liq.read() { *g } else { LiqState::default() };
             let cex_edge = if q.bid > 0.0 && dex_sell > 0.0 && dex_buy < 999999.0 { ((q.bid - dex_buy)/dex_buy * 100.0).max((dex_sell - q.ask)/q.ask * 100.0) } else { -999.0 };
             let us = t_math.elapsed().as_micros();
-            let _ = writeln!(logf, "{},{:.4},{:.4},{},{:.3},{},{}", hdr.number, best.0, cex_edge, lq.targets, lq.min_hf, us, best.1);
-            if seen % 3 == 0 || best.0 > 0.01 || cex_edge > 0.05 || lq.targets > 0 {
-                println!("[{:02}/15] Blk #{} | {}us | DEX:{:+.4}% | CEX:{:+.4}% | LIQ({} accts): minHF={:.2} (${:.0})", seen, hdr.number, us, best.0, cex_edge, lq.tracked, lq.min_hf, lq.min_debt);
+            let _ = writeln!(logf, "{},{:.4},{:.4},{},{:.3},{},{}", hdr.number, best_pct, cex_edge, lq.targets, lq.min_hf, us, best_route);
+            let net_usd = 10000.0 * (best_pct / 100.0) - 0.01;
+            if live_exec && net_usd >= 1.00 && !best_steps.is_empty() {
+                if let (Ok(pk), Ok(ha)) = (std::env::var("PRIVATE_KEY"), std::env::var("HANDS_ADDR")) {
+                    if let Ok(addr) = ha.parse::<Address>() { let _ = crate::executor::fire_live_arb(&http_rpc, &pk, addr, 10000.0, best_steps.clone()).await; }
+                }
+            }
+            if seen % 3 == 0 || best_pct > 0.01 || cex_edge > 0.05 || lq.targets > 0 {
+                println!("[{:02}] Blk #{} | {}us | DEX:{:+.4}% | CEX:{:+.4}% | LIQ({}): minHF={:.2}", seen, hdr.number, us, best_pct, cex_edge, lq.tracked, lq.min_hf);
             }
         }
-        if seen >= 15 { break; }
+        if !forever && seen >= 15 { break; }
     }
     Ok(())
 }
