@@ -1,0 +1,9 @@
+[package]
+name = "rust_brain"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy = { version = "1", features = ["essentials", "provider-ws", "pubsub"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures-util = "0.3"

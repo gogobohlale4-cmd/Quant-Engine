@@ -1,0 +1,8 @@
+rust_brain/target/
+hands/out/
+hands/cache/
+hands/lib/
+.env
+*.log
+logs.csv
+__pycache__/
