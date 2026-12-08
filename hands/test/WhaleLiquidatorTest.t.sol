@@ -24,11 +24,11 @@ contract WhaleLiquidatorTest is Test {
         IAaveFull(AAVE).borrow(USDC, 10_000e6, 2, 0, borrower);
         vm.stopPrank();
         address whale = address(0xBEEF2);
-        vm.deal(whale, 20e18);
+        vm.deal(whale, 16e18);
         vm.startPrank(whale);
-        IWETH(WETH).deposit{value: 20e18}();
-        uint256 usdcOut = IAeroV2(AERO_V2).getAmountOut(20e18, WETH);
-        require(IERC20(WETH).transfer(AERO_V2, 20e18), "xfer");
+        IWETH(WETH).deposit{value: 16e18}();
+        uint256 usdcOut = IAeroV2(AERO_V2).getAmountOut(16e18, WETH);
+        require(IERC20(WETH).transfer(AERO_V2, 16e18), "xfer");
         IAeroV2(AERO_V2).swap(0, usdcOut, whale, "");
         vm.stopPrank();
         address oracle = IAddrProv(PROV).getPriceOracle();
@@ -38,7 +38,6 @@ contract WhaleLiquidatorTest is Test {
         uint256 b0 = IERC20(USDC).balanceOf(address(this));
         hands.executeLiq(USDC, WETH, borrower, 5_000e6, 50e6, steps);
         uint256 profit = (IERC20(USDC).balanceOf(address(this)) - b0) / 1e6;
-        console2.log("Aave Debt Covered ($):", uint256(5000));
         console2.log("Liquidation Profit Landed ($):", profit);
         assertGt(profit, 50);
     }
