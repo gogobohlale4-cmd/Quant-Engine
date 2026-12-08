@@ -29,9 +29,10 @@ pub async fn run_liquidator(shared: Arc<RwLock<LiqState>>) {
     let aero_cl = address!("0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59");
     let b_topic = keccak256("Borrow(address,address,address,uint256,uint8,uint256,uint16)");
     loop {
-        let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| "https://base-rpc.publicnode.com".to_string());
+        let liq_rpc = std::env::var("LIQ_RPC").unwrap_or_else(|_| "https://base-rpc.publicnode.com".to_string());
+        let exec_rpc = std::env::var("RPC_URL").unwrap_or_else(|_| liq_rpc.clone());
         let live_exec = std::env::var("LIVE_EXEC").unwrap_or_default() == "1";
-        if let Ok(url) = rpc_url.parse() {
+        if let Ok(url) = liq_rpc.parse() {
             let provider = ProviderBuilder::new().connect_http(url);
             if let Ok(latest) = provider.get_block_number().await {
                 let filter = Filter::new().address(aave).event_signature(b_topic).from_block(latest.saturating_sub(10000)).to_block(latest);
@@ -64,12 +65,10 @@ pub async fn run_liquidator(shared: Arc<RwLock<LiqState>>) {
                                             if let Ok(haddr) = ha.parse::<Address>() {
                                                 let dp = IAaveData::new(dp_addr, &provider);
                                                 if let (Ok(du), Ok(dw)) = (dp.getUserReserveData(usdc, users[idx]).call().await, dp.getUserReserveData(weth, users[idx]).call().await) {
-                                                    let u_debt = du.vDebt;
-                                                    let w_col = dw.aBal;
-                                                    if u_debt > U256::ZERO && w_col > U256::ZERO {
-                                                        let cover = u_debt / U256::from(2_u64);
+                                                    if du.vDebt > U256::ZERO && dw.aBal > U256::ZERO {
+                                                        let cover = du.vDebt / U256::from(2_u64);
                                                         let steps = vec![(0_u8, aero_cl, weth, true)];
-                                                        let _ = crate::executor::fire_live_liq(&rpc_url, &pk, haddr, usdc, weth, users[idx], cover, steps).await;
+                                                        let _ = crate::executor::fire_live_liq(&exec_rpc, &pk, haddr, usdc, weth, users[idx], cover, steps).await;
                                                     }
                                                 }
                                             }
@@ -84,6 +83,6 @@ pub async fn run_liquidator(shared: Arc<RwLock<LiqState>>) {
                 }
             }
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(4)).await;
+        tokio::time::sleep(tokio::time::Duration::from_secs(12)).await;
     }
 }
